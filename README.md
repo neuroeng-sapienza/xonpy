@@ -12,7 +12,7 @@ Brain Products publishes no SDK or protocol for the X.on. xonpy is built on a re
 - EEG in **µV** for F3, F4, C3, Cz, C4, P3 and P4, plus the accelerometer in **g**, at 125 or 250 Hz.
 - **LSL output** (an EEG stream plus an accelerometer stream) with channel labels and units, ready for LabRecorder, OpenViBE, MNE-LSL, BCI pipelines and so on.
 - Async Python API: `async for chunk in headset.stream()`, or callbacks.
-- Automatic reconnect, dropped-sample detection (sample counter), battery and RSSI in every packet.
+- Automatic reconnect, dropped-sample and restart detection (sample counter and headset time), battery and RSSI in every packet. Notifications that cannot be decoded are reported, never dropped silently.
 - Replay of recordings through the same API, so code can be tested without the headset.
 - Tools: a live GUI (electrode map plus scrolling traces), a raw recorder, and a parser for Android Bluetooth HCI snoop logs.
 
@@ -111,6 +111,8 @@ Each `Chunk` holds the samples of one BLE packet (6 at 250 Hz):
 | `saturated` | (n, 8) bool | sample at the ADC rail (no contact / overload), 7 EEG + AUX |
 | `seq` | (n,) uint16 | headset sample counter |
 | `lost` | int | samples missing just before this chunk |
+| `restart` | bool | the headset restarted its sample counter just before this chunk (after a reconnect); the number of samples missed is then unknown |
+| `anomalies` | int | counter irregularities in this chunk (e.g. a repeated counter) |
 | `time` | float | host `time.time()` when the packet arrived |
 | `battery_mv`, `rssi` | int | from the packet trailer |
 
