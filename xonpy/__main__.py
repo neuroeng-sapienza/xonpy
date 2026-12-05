@@ -48,21 +48,22 @@ async def cmd_lsl(args):
         outlet = LslOutlet(src.info, aux=args.aux, accel=not args.no_accel)
         print(f"LSL: '{outlet.eeg.get_info().name()}' {src.info.rate} Hz, "
               f"gain {src.info.gain}, highpass {src.info.highpass:g} Hz. Ctrl-C to stop")
-        n = lost = 0
+        n = lost = restarts = 0
         sat = None
         last, t0 = None, time.monotonic()
         async for chunk in src.stream():
             outlet.push(chunk)
             n += len(chunk.seq)
             lost += chunk.lost
+            restarts += chunk.restart
             s = chunk.saturated[:, :7].sum(0)
             sat = s if sat is None else sat + s
             last = chunk
             if time.monotonic() - t0 >= 5:
                 dt = time.monotonic() - t0
                 bad = ", ".join(f"{name} {100 * v / n:.0f}%" for name, v in zip(xp.CHANNEL_NAMES, sat) if v)
-                print(f"{n / dt:6.1f} smp/s  lost {lost}  {last.battery_mv} mV  {last.rssi} dBm"
-                      + (f"  saturated: {bad}" if bad else ""))
+                print(f"{n / dt:6.1f} smp/s  lost {lost}  restarts {restarts}  {last.battery_mv} mV  "
+                      f"{last.rssi} dBm" + (f"  saturated: {bad}" if bad else ""))
                 n, sat, t0 = 0, None, time.monotonic()
 
 

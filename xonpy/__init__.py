@@ -10,9 +10,25 @@
     asyncio.run(main())
 
 LSL: xonpy.lsl.LslOutlet (needs pylsl), or `python -m xonpy lsl`.
-"""
-from .client import RATES, DeviceInfo, ReplaySource, XonClient, scan
-from .data import EEG_NAMES, Chunk, ChunkBuilder
 
-__all__ = ["XonClient", "ReplaySource", "DeviceInfo", "scan", "RATES",
-           "Chunk", "ChunkBuilder", "EEG_NAMES"]
+The names below are imported on first use, so `import xonpy.protocol` needs only the
+standard library, and the replay and the data classes work without bleak.
+"""
+__version__ = "0.1.1"
+
+_EXPORTS = {
+    "XonClient": "client", "ReplaySource": "client", "DeviceInfo": "client", "scan": "client",
+    "RATES": "client", "Chunk": "data", "ChunkBuilder": "data", "EEG_NAMES": "data",
+}
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name):
+    if name in _EXPORTS:
+        import importlib
+        return getattr(importlib.import_module(f".{_EXPORTS[name]}", __name__), name)
+    raise AttributeError(f"module 'xonpy' has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted([*globals(), *_EXPORTS])

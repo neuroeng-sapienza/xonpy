@@ -5,11 +5,10 @@
             print(chunk.eeg.mean(0))
 
 Callbacks (on_chunk, on_packet, on_event, on_disconnect) are an alternative to stream().
+bleak is imported only when the headset is used, so the replay works without it.
 """
-import asyncio, logging, struct, time
+import asyncio, collections, logging, struct, time
 from dataclasses import dataclass
-
-from bleak import BleakClient, BleakScanner
 
 from . import protocol as xp
 from .data import Chunk, ChunkBuilder
@@ -17,6 +16,11 @@ from .data import Chunk, ChunkBuilder
 log = logging.getLogger("xonpy")
 
 RATES = (125, 250)   # what the official app offers
+
+
+def _bleak():
+    import bleak
+    return bleak
 
 
 @dataclass
@@ -36,31 +40,56 @@ class DeviceInfo:
 
 async def scan(timeout=5.0):
     """Returns [(BLEDevice, rssi)] for advertising X.on headsets."""
-    found = await BleakScanner.discover(timeout=timeout, return_adv=True)
+    found = await _bleak().BleakScanner.discover(timeout=timeout, return_adv=True)
     return [(d, adv.rssi) for d, adv in found.values()
             if (adv.local_name or d.name or "").startswith(xp.NAME_PREFIX)]
 
 
 class _Source:
-    """Shared delivery: parse notifications, build chunks, feed callbacks and stream()."""
+    """Shared delivery: parse notifications, build chunks, feed callbacks and stream().
+
+    on_packet sees every notification as it arrived, duplicates and undecodable ones included,
+    so a raw recorder keeps the evidence. Chunks never contain a duplicated notification.
+    """
+
+    NO_SAMPLE_WARNING = 50   # notifications after start() with no decodable sample
 
     def __init__(self):
         self.on_chunk = None        # callable(Chunk)
         self.on_packet = None       # callable(raw bytes, Packet or None), e.g. for raw logging
-        self.on_event = None        # callable(str): connection state, writes, reads
+        self.on_event = None        # callable(str): connection state, writes, reads, warnings
         self.on_disconnect = None   # callable(), when the link drops (before any reconnect)
         self.info = None
+        self.counters = collections.Counter()   # duplicates, undecodable, unknown records, ...
         self._builder = ChunkBuilder()
         self._queues = []
+        self._last_raw = None
+        self._since_start = collections.Counter()
+        self._lengths = collections.Counter()
 
     def _emit(self, text):
         log.info(text)
         if self.on_event:
             self.on_event(text)
 
+    def _warn(self, key, text):
+        """Count an anomaly; report it the 1st, 10th, 100th, ... time."""
+        self.counters[key] += 1
+        n = self.counters[key]
+        if n == 10 ** (len(str(n)) - 1):
+            text = f"warning: {text}" + (f" ({n} so far)" if n > 1 else "")
+            log.warning(text)
+            if self.on_event:
+                self.on_event(text)
+
     def _set_scale(self):
-        self._builder = ChunkBuilder(xp.uv_per_lsb(self.info.resolution_uv, self.info.gain or 1),
-                                     self.info.accel_mg / 1000)
+        """Scales and rate from self.info. Keeps continuity across reconnects."""
+        self._builder.configure(xp.uv_per_lsb(self.info.resolution_uv, self.info.gain or 1),
+                                self.info.accel_mg / 1000, self.info.rate or None)
+
+    def _started(self):
+        self._since_start.clear()
+        self._lengths.clear()
 
     def _deliver(self, data: bytes, t: float):
         try:
@@ -69,9 +98,33 @@ class _Source:
             pkt = None
         if self.on_packet:
             self.on_packet(data, pkt)
+        if data == self._last_raw:
+            # Two identical notifications in a row cannot both be real: the counter moves.
+            # Seen when a stale BLE subscription survives a reconnect.
+            self._warn("duplicates", "duplicate notification dropped")
+            return
+        self._last_raw = data
+        self._since_start["notifications"] += 1
+        self._lengths[len(data)] += 1
+        if pkt is None:
+            self._warn("undecodable", f"undecodable notification of {len(data)} bytes dropped "
+                                      "(truncated? check the BLE MTU)")
+            return
+        for tag, payload in pkt.unknown:
+            self._warn(f"unknown_0x{tag:02x}",
+                       f"record 0x{tag:02x} ({len(payload)} bytes) not decoded by this xonpy version: "
+                       "its samples are dropped")
+        if pkt.samples:
+            self._since_start["samples"] += len(pkt.samples)
+        elif (self._since_start["notifications"] == self.NO_SAMPLE_WARNING
+              and not self._since_start["samples"]):
+            self._warn("no_samples", f"{self.NO_SAMPLE_WARNING} notifications and no sample decoded; "
+                                     f"lengths {dict(self._lengths)}")
         chunk = self._builder(pkt, t) if pkt else None
         if chunk is None:
             return
+        if chunk.restart:
+            self._emit("headset restarted its sample counter")
         if self.on_chunk:
             self.on_chunk(chunk)
         for q in self._queues:
@@ -105,10 +158,15 @@ class _Source:
 
 
 class XonClient(_Source):
-    """BLE connection to one X.on headset."""
+    """BLE connection to one X.on headset.
+
+    reconnect: after an unexpected drop, try again every reconnect_delay seconds until close().
+    Each attempt waits up to connect_timeout for the headset; the scan is repeated only when
+    the Bluetooth stack no longer knows the device.
+    """
 
     def __init__(self, address=None, *, rate=250, gain=8, highpass=0.5, mode="eeg",
-                 reconnect=True, scan_timeout=15.0, connect_timeout=20.0):
+                 reconnect=True, scan_timeout=15.0, connect_timeout=20.0, reconnect_delay=1.0):
         super().__init__()
         if rate not in RATES:
             raise ValueError(f"rate must be one of {RATES}")
@@ -118,6 +176,7 @@ class XonClient(_Source):
         self.rate, self.gain, self.highpass, self.mode = rate, gain, highpass, mode
         self.reconnect = reconnect
         self.scan_timeout, self.connect_timeout = scan_timeout, connect_timeout
+        self.reconnect_delay = reconnect_delay
         self.ble = None          # the BleakClient, for raw GATT access
         self.device = None
         self._configure = True
@@ -130,25 +189,43 @@ class XonClient(_Source):
         return bool(self.ble and self.ble.is_connected)
 
     async def find(self):
+        scanner = _bleak().BleakScanner
         if self.address:
-            dev = await BleakScanner.find_device_by_address(self.address, timeout=self.scan_timeout)
+            dev = await scanner.find_device_by_address(self.address, timeout=self.scan_timeout)
         else:
-            dev = await BleakScanner.find_device_by_filter(
+            dev = await scanner.find_device_by_filter(
                 lambda d, ad: (ad.local_name or d.name or "").startswith(xp.NAME_PREFIX),
                 timeout=self.scan_timeout)
         if dev is None:
             raise RuntimeError("X.on not found. Is it switched on, and is the phone app closed?")
         return dev
 
-    async def connect(self):
+    async def _release(self):
+        """Disconnect the previous BleakClient, if any.
+
+        With bleak >= 3.0 a client that lost its link keeps its D-Bus connection until
+        disconnect() is called, and BlueZ re-enables that client's notifications when the
+        headset reconnects: every notification would then arrive twice."""
+        old, self.ble = self.ble, None
+        if old is None:
+            return
+        try:
+            await asyncio.wait_for(old.disconnect(), 10)
+        except Exception as e:
+            self._emit(f"releasing the old connection failed: {e!r}")
+
+    async def connect(self, read_info=True):
+        """Find the headset (unless already known), connect, and read its information."""
         self._closing = False
+        await self._release()
         self.device = self.device or await self.find()
         self._emit(f"connecting to {self.device.name} {self.device.address}")
-        self.ble = BleakClient(self.device, disconnected_callback=self._on_ble_disconnect,
-                               timeout=self.connect_timeout)
+        self.ble = _bleak().BleakClient(self.device, disconnected_callback=self._on_ble_disconnect,
+                                        timeout=self.connect_timeout)
         await self.ble.connect()
         self._emit("connected")
-        self.info = await self.read_info()
+        if read_info or self.info is None:
+            self.info = await self.read_info()
 
     async def read_info(self) -> DeviceInfo:
         rd = lambda uuid: self.ble.read_gatt_char(uuid)
@@ -174,7 +251,7 @@ class XonClient(_Source):
         return struct.unpack_from(fmt, raw)[0]
 
     async def start(self, configure=True):
-        """Run the app's start sequence (CLAUDE.md). configure=False keeps the headset's settings."""
+        """Run the app's start sequence (docs/protocol.md). configure=False keeps the headset's settings."""
         self._configure = configure
         await self._write(xp.CHR_OPTIONS, b"\x00")
         if configure:
@@ -188,6 +265,7 @@ class XonClient(_Source):
             raise RuntimeError(f"headset did not accept rate {self.rate} / gain {self.gain}, "
                                f"reads back {self.info.rate} / {self.info.gain}")
         self._set_scale()
+        self._started()
         await self.ble.start_notify(xp.CHR_DATA, self._on_notify)
         self._emit("notify on")
         await self._write(xp.CHR_MODE, bytes([xp.MODES[self.mode]]))
@@ -217,33 +295,39 @@ class XonClient(_Source):
     def _on_notify(self, _, data):
         self._deliver(bytes(data), time.time())
 
-    def _on_ble_disconnect(self, _):
+    def _on_ble_disconnect(self, client):
+        if client is not self.ble:
+            return               # a client already replaced by a newer one
         self._emit("disconnected")
         if self.on_disconnect:
             self.on_disconnect()
-        if self._streaming and self.reconnect and not self._closing:
+        reconnecting = self._reconnect_task is not None and not self._reconnect_task.done()
+        if self._streaming and self.reconnect and not self._closing and not reconnecting:
             self._reconnect_task = asyncio.ensure_future(self._reconnect())
 
     async def _reconnect(self):
-        delay = 1.0
+        t0, attempts = time.monotonic(), 0
+        not_found = _bleak().exc.BleakDeviceNotFoundError
         while not self._closing:
-            await asyncio.sleep(delay)
+            await asyncio.sleep(self.reconnect_delay)
+            attempts += 1
             try:
-                await self.connect()
-                self._builder.reset()
+                await self.connect(read_info=False)
                 await self.start(self._configure)
-                self._emit("reconnected")
-                return
             except Exception as e:
-                self._emit(f"reconnect failed: {e}")
-                if self.ble:
-                    await self.ble.disconnect()
-                self.device = None    # scan again next time
-                delay = min(delay * 2, 30)
+                self._emit(f"reconnect failed: {e!r}")
+                if isinstance(e, not_found):
+                    self.device = None    # the stack forgot the headset: scan again next time
+                continue
+            self._emit("reconnected")
+            self._emit(f"outage {time.monotonic() - t0:.1f} s, {attempts} attempt(s)")
+            return
 
 
 class ReplaySource(_Source):
-    """Plays back an xon_record.py recording (or xon_notify.csv) with the original pacing."""
+    """Plays back an xon_record.py recording (or xon_notify.csv) with the original pacing.
+
+    speed=0 plays as fast as possible."""
 
     def __init__(self, path, speed=1.0, loop=False):
         super().__init__()
@@ -255,30 +339,34 @@ class ReplaySource(_Source):
         if not self.rows:
             raise RuntimeError(f"no notifications in {self.path}")
         self.info = DeviceInfo(name="replay", address=self.path, serial="replay", rate=250, gain=8)
+        formats = {"e2951401": ("rate", "<h"), "e2951403": ("gain", "<h"), "e2951405": ("highpass", "<f")}
         for _, kind, data in xp.read_rows(self.path):
-            if kind == "event" and data.startswith(("read e2951401", "read e2951403")):
-                v = int.from_bytes(bytes.fromhex(data.split()[2]), "little", signed=True)
-                if data.startswith("read e2951401"):
-                    self.info.rate = v
-                else:
-                    self.info.gain = v
-        self._emit(f"replaying {self.path} ({len(self.rows)} packets, {self.info.rate} Hz, gain {self.info.gain})")
+            parts = data.split()
+            if kind == "event" and len(parts) == 3 and parts[0] == "read" and parts[1] in formats:
+                field, fmt = formats[parts[1]]
+                try:
+                    setattr(self.info, field, struct.unpack(fmt, bytes.fromhex(parts[2]))[0])
+                except (ValueError, struct.error):
+                    pass
+        self._emit(f"replaying {self.path} ({len(self.rows)} packets, {self.info.rate} Hz, "
+                   f"gain {self.info.gain}, highpass {self.info.highpass:g} Hz)")
 
     async def start(self, configure=True):
         self._set_scale()
+        self._started()
         self._task = asyncio.ensure_future(self._run())
 
     async def _run(self):
         while True:
             t0, w0 = self.rows[0][0], time.monotonic()
             for t, data in self.rows:
-                delay = (t - t0) / self.speed - (time.monotonic() - w0)
-                if delay > 0:
-                    await asyncio.sleep(delay)
+                delay = (t - t0) / self.speed - (time.monotonic() - w0) if self.speed else 0
+                await asyncio.sleep(max(delay, 0))   # sleep(0) still lets consumers keep up
                 self._deliver(bytes.fromhex(data), time.time())
             if not self.loop:
                 break
             self._builder.reset()
+            self._last_raw = None
         self._emit("replay finished")
         self._end_streams()
 
