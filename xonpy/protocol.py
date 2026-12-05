@@ -1,6 +1,6 @@
 """X.on EEG headset protocol: UUIDs, command values and notification parser.
 
-Reverse-engineered from an HCI snoop of the official app, see CLAUDE.md.
+Reverse-engineered from an HCI snoop of the official app, see docs/protocol.md.
 Pure Python (stdlib only), no BLE dependency, so it can be tested on captured data
 and serves as the reference for the ESP32 port.
 
@@ -89,8 +89,95 @@ def parse(data: bytes) -> Packet:
     return pkt
 
 
+@dataclass
+class Gap:
+    """What happened between the previous notification and this one."""
+    lost: int = 0          # samples missing just before this notification
+    restart: bool = False  # the headset started a new session: counter and time_ms reset, loss unknown
+    anomalies: int = 0     # counter steps other than +1 inside the notification, trailer mismatch, ...
+
+
+class Continuity:
+    """Lost samples and restarts, from the sample counter and the trailer's time_ms together.
+
+    The u16 counter wraps every 65536 samples (262 s at 250 Hz), so its step alone cannot tell
+    a restart from a gap: a restart from an old counter above 32768 looks like a gap of
+    thousands of samples. time_ms (u32, ms, the time of the notification's last sample) goes
+    down only when the headset starts a new session, and it tells how many times the counter
+    wrapped during an outage. time_ms is not the sampling clock (it runs about 27 ppm fast on
+    the sample count), so it is compared with a tolerance, never used as a time base.
+
+    rate: the sample rate in Hz. Without it the period is estimated from the stream, and the
+    counter alone decides until an estimate exists.
+    """
+
+    def __init__(self, rate=None):
+        self.rate = rate
+        self._period = None      # ms per sample, estimated when rate is None
+        self.reset()
+        self.lost = self.gaps = self.restarts = self.anomalies = 0
+
+    def reset(self):
+        """Forget the previous notification: the next one starts a new stream."""
+        self.last_seq = None
+        self.last_tms = None
+
+    def feed(self, pkt: "Packet") -> Gap:
+        if not pkt.samples:
+            return Gap()
+        seqs = [s.seq for s in pkt.samples]
+        g = Gap(anomalies=sum((b - a) & 0xFFFF != 1 for a, b in zip(seqs, seqs[1:])))
+        tr = pkt.trailer
+        if tr is not None and tr.last_seq != seqs[-1]:
+            g.anomalies += 1
+        tms = tr.t_ms if tr is not None else None
+        if self.last_seq is not None:
+            self._compare(seqs, tms, g)
+        self.last_seq, self.last_tms = seqs[-1], tms
+        self.lost += g.lost
+        self.gaps += g.lost > 0
+        self.restarts += g.restart
+        self.anomalies += g.anomalies
+        return g
+
+    def _compare(self, seqs, tms, g):
+        d = (seqs[0] - self.last_seq) & 0xFFFF        # counter step to the first new sample
+        inner = (seqs[-1] - seqs[0]) & 0xFFFF         # counter steps inside this notification
+        timed = tms is not None and self.last_tms is not None
+        if timed and tms < self.last_tms:
+            g.restart = True
+            return
+        if timed and tms == self.last_tms:
+            if seqs[-1] == self.last_seq:              # the same notification again
+                g.anomalies += 1
+            else:                                      # a new session with the same first time_ms
+                g.restart = True
+            return
+        period = 1000 / self.rate if self.rate else self._period
+        if not timed or period is None:
+            # Counter only, as in xonpy 0.1.0: a step of half the range or more is not a loss.
+            if d == 0:
+                g.anomalies += 1
+            elif 1 < d < 0x8000:
+                g.lost = d - 1
+            elif d == 1 and timed:
+                self._period = (tms - self.last_tms) / (inner + 1)
+            return
+        elapsed = (tms - self.last_tms) / period - inner   # samples from the old last to the new first
+        k = round((elapsed - d) / 65536)                   # counter wraps during the outage
+        step = d + 65536 * k
+        if step < 1 or abs(step - elapsed) > max(2.0, 1e-4 * elapsed):
+            g.restart = True                               # counter and time_ms disagree: new session
+            return
+        g.lost = step - 1
+        if step == 1 and self.rate is None:
+            self._period = (tms - self.last_tms) / (inner + 1)
+
+
 class SeqTracker:
-    """Detects dropped samples from the u16 sample counter."""
+    """Detects dropped samples from the u16 sample counter alone.
+
+    Kept for compatibility: it cannot tell a restart from a gap (see Continuity)."""
 
     def __init__(self):
         self.last = None
