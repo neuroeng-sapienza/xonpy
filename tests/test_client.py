@@ -34,6 +34,9 @@ class Fake:
         self.scanned_addresses = []
         self.failures = []          # exceptions to raise on the next connect() calls
         self.mode = 0               # Recording Mode: kept across drops, 0 after a power cycle
+        self.block_connect = False  # connect() waits, as BlueZ does for a device that is silent
+        self.cancelled_connects = 0 # pending connects cancelled cleanly in BlueZ
+        self.orphans = 0            # pending connects left in BlueZ: completed later, held by nobody
         self.values = dict(READS)
         fake = self
 
@@ -62,6 +65,7 @@ class Fake:
         class Client:
             def __init__(self, device, disconnected_callback, timeout):
                 self.callback, self.connected, self.disconnects, self.notify = disconnected_callback, False, 0, None
+                self.bus_closed = False
                 fake.clients.append(self)
 
             @property
@@ -71,10 +75,23 @@ class Fake:
             async def connect(self):
                 if fake.failures:
                     raise fake.failures.pop(0)
+                if fake.block_connect:
+                    try:
+                        await asyncio.Event().wait()
+                    except asyncio.CancelledError:
+                        # bleak's clean-up sends Disconnect on its D-Bus connection, which cancels
+                        # BlueZ's pending Connect; it fails if that connection is already closed
+                        await asyncio.sleep(0)
+                        if self.bus_closed:
+                            fake.orphans += 1
+                        else:
+                            fake.cancelled_connects += 1
+                        raise
                 self.connected = True
 
             async def disconnect(self):
                 self.disconnects += 1
+                self.bus_closed = True
                 self.connected = False
                 self.callback(self)
 
@@ -363,3 +380,22 @@ def test_sigterm_stops_like_ctrl_c(tmp_path):
     text = "".join(out) + rest
     assert p.returncode == 0, text
     assert text.rstrip().endswith("stopped"), text
+
+
+def test_close_during_a_reconnect_cancels_the_pending_connect(fake):
+    """close() while a reconnect waits for a silent headset: BlueZ's pending Connect must be
+    cancelled, or bluetoothd completes it later and the headset is held by nobody."""
+    async def run():
+        xon = XonClient(reconnect_delay=0.01)
+        events = []
+        xon.on_event = events.append
+        await xon.connect()
+        await xon.start()
+        fake.block_connect = True                 # the headset went silent (battery, range)
+        xon.ble.drop()
+        await wait_for(lambda: len(fake.clients) == 2)
+        await asyncio.sleep(0.01)                 # the new client is waiting in connect()
+        await xon.close()
+        await asyncio.sleep(0.05)                 # any clean-up still pending runs now
+    asyncio.run(run())
+    assert (fake.cancelled_connects, fake.orphans) == (1, 0)

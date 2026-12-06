@@ -14,7 +14,7 @@ LSL: xonpy.lsl.LslOutlet (needs pylsl), or `python -m xonpy lsl`.
 The names below are imported on first use, so `import xonpy.protocol` needs only the
 standard library, and the replay and the data classes work without bleak.
 """
-__version__ = "0.1.1"
+__version__ = "0.1.2"
 
 _EXPORTS = {
     "XonClient": "client", "ReplaySource": "client", "DeviceInfo": "client", "scan": "client",

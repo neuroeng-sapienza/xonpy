@@ -359,9 +359,19 @@ class XonClient(_Source):
     async def close(self):
         """Stop, disconnect, end stream() iterators. No reconnect after this."""
         self._closing = True
-        for task in (self._reconnect_task, self._restart_task, self._watchdog):
-            if task:
-                task.cancel()
+        if self._watchdog:
+            self._watchdog.cancel()
+        tasks = [t for t in (self._reconnect_task, self._restart_task)
+                 if t and not t.done() and t is not asyncio.current_task()]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            # Let them unwind before disconnecting. A connect that is cancelled while BlueZ
+            # waits for the headset sends Disconnect on the client's D-Bus connection, which
+            # cancels the pending Connect; disconnecting the client now would close that
+            # connection first, and bluetoothd would complete the Connect later on its own,
+            # leaving the headset connected to nobody (and not advertising).
+            await asyncio.wait(tasks, timeout=10)
         try:
             await self.stop()
         except Exception as e:
