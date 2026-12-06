@@ -31,6 +31,10 @@ firmware 33030501). The API is unchanged; new fields and options are additions.
   `0x91`–`0x93`, which the headset sends when another app left it in that mode). Both now raise
   warnings through `on_event` and the `xonpy` logger, as does a stream that yields no sample.
 - A link drop during a reconnect started a second reconnect loop alongside the first.
+- **`xonpy lsl` stopped with SIGTERM (as systemd does) left the headset connected.** Python exited
+  without the stop sequence, BlueZ kept the link, and a connected X.on does not advertise, so the
+  next run could not find it. SIGTERM now stops like Ctrl-C: notifications off, mode `00`,
+  disconnect.
 - **A start could stream nothing, silently.** With the rate left at 500 Hz (by another app or a
   24-bit session), writing Recording Options `00` without the rate leaves 500 Hz, and the headset
   then sends no notification at all. `start(configure=False)` now refuses a rate that 16-bit
@@ -54,6 +58,11 @@ firmware 33030501). The API is unchanged; new fields and options are additions.
 - `ReplaySource(speed=0)` plays as fast as possible.
 - `xonpy.__version__`.
 - Tests on short bench recordings (headset on a table, identifiers removed).
+
+### Changed
+- **Without an address, xonpy no longer takes the first X.on it finds.** It scans for a few seconds
+  and refuses to choose when more than one X.on is in range (another headset, an emulator),
+  listing them; choose one with `--address`.
 
 ## [0.1.0] - 2026-10-24
 

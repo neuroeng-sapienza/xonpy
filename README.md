@@ -158,6 +158,7 @@ The tests run on a captured packet log (`tests/data/xon_notify.csv`) and need no
 
 ## Troubleshooting
 
+- **"2 X.on in range"**: another headset or an emulator is advertising nearby. Choose yours with `--address` (the message lists the addresses).
 - **"X.on not found"**: the headset is off or out of range, or still connected to the phone app. Close the app, or switch off the phone's Bluetooth.
 - **Everything saturated / grey in the GUI**: the electrodes are too dry or not touching the skin, or the ear clip isn't on. Wet the sponges and the ear clip with saline.
 - **Strong 50/60 Hz hum**: normal for a mains environment. Filter in your processing (the GUI notch is display-only), and keep away from power supplies.

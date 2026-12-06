@@ -6,7 +6,7 @@
   python -m xonpy lsl --replay recordings/X.csv      # same, from a recording (no headset needed)
   python -m xonpy summary|decode|impedance FILE.csv  # offline tools for raw recordings
 """
-import argparse, asyncio, dataclasses, logging, sys, time
+import argparse, asyncio, dataclasses, logging, signal, sys, time
 
 from . import protocol as xp
 from .client import RATES, ReplaySource, XonClient, scan
@@ -44,6 +44,13 @@ async def cmd_lsl(args):
         src = XonClient(args.address, rate=args.rate, gain=args.gain, highpass=args.highpass,
                         scan_timeout=args.scan_timeout)
     src.on_event = lambda s: print(f"[{time.strftime('%H:%M:%S')}] {s}")
+    try:
+        await _stream_lsl(src, args, LslOutlet)
+    finally:
+        print(f"[{time.strftime('%H:%M:%S')}] stopped")   # after close(): stream stopped, link closed
+
+
+async def _stream_lsl(src, args, LslOutlet):
     async with src:
         outlet = LslOutlet(src.info, aux=args.aux, accel=not args.no_accel)
         print(f"LSL: '{outlet.eeg.get_info().name()}' {src.info.rate} Hz, "
@@ -65,6 +72,18 @@ async def cmd_lsl(args):
                 print(f"{n / dt:6.1f} smp/s  lost {lost}  restarts {restarts}  {last.battery_mv} mV  "
                       f"{last.rssi} dBm" + (f"  saturated: {bad}" if bad else ""))
                 n, sat, t0 = 0, None, time.monotonic()
+
+
+async def _until_signal(coro):
+    """Run a command; SIGTERM (what systemd sends) stops it like Ctrl-C, so that the stream is
+    stopped and the headset disconnected. Otherwise BlueZ keeps the headset connected, and a
+    connected X.on does not advertise: the next run would not find it."""
+    task = asyncio.current_task()
+    try:
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, task.cancel)
+    except (NotImplementedError, AttributeError):     # Windows: no SIGTERM handler in asyncio
+        pass
+    return await coro
 
 
 def main():
@@ -92,8 +111,8 @@ def main():
         getattr(xp, f"cmd_{args.cmd}")(args.file)
         return
     try:
-        asyncio.run({"scan": cmd_scan, "info": cmd_info, "lsl": cmd_lsl}[args.cmd](args))
-    except KeyboardInterrupt:
+        asyncio.run(_until_signal({"scan": cmd_scan, "info": cmd_info, "lsl": cmd_lsl}[args.cmd](args)))
+    except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     except RuntimeError as e:
         sys.exit(str(e))

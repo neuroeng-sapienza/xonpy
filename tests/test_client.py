@@ -40,11 +40,18 @@ class Fake:
         class Device:
             name, address = "X.on TEST", "00:00:00:00:00:01"
 
+        self.visible = [Device()]   # what a scan by name sees
+
         class Scanner:
             @staticmethod
             async def find_device_by_filter(f, timeout):
                 fake.scans += 1
                 return Device()
+
+            @staticmethod
+            async def discover(timeout, return_adv):
+                fake.scans += 1
+                return {d.address: (d, types.SimpleNamespace(local_name=d.name, rssi=-50)) for d in fake.visible}
 
             @staticmethod
             async def find_device_by_address(address, timeout):
@@ -323,3 +330,36 @@ def test_500_hz_without_configuring_is_refused(fake):
         await xon.close()
     asyncio.run(run())
     assert 1 not in [d[0] for u, d in fake.writes if u == xp.CHR_MODE]   # never started
+
+
+def test_several_x_on_in_range_are_refused(fake):
+    fake.visible.append(types.SimpleNamespace(name="X.on EMULATOR", address="00:00:00:00:00:02"))
+
+    async def run():
+        xon = XonClient()
+        with pytest.raises(RuntimeError, match="2 X.on in range .*00:00:00:00:00:02.*--address"):
+            await xon.connect()
+        assert not fake.clients                   # no connection attempted
+
+    asyncio.run(run())
+
+
+def test_sigterm_stops_like_ctrl_c(tmp_path):
+    """`xonpy lsl` under systemd: SIGTERM must run the stop sequence (here, a replay's close)."""
+    import os, signal, subprocess, sys, time
+    if os.name != "posix":
+        pytest.skip("SIGTERM handling is POSIX-only")
+    pytest.importorskip("pylsl")
+    from test_protocol import CAPTURE
+    p = subprocess.Popen([sys.executable, "-u", "-m", "xonpy", "lsl", "--replay", str(CAPTURE), "--loop"],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    out, deadline = [], time.monotonic() + 30
+    for line in p.stdout:
+        out.append(line)
+        if line.startswith("LSL:") or time.monotonic() > deadline:
+            break
+    p.send_signal(signal.SIGTERM)
+    rest, _ = p.communicate(timeout=20)
+    text = "".join(out) + rest
+    assert p.returncode == 0, text
+    assert text.rstrip().endswith("stopped"), text

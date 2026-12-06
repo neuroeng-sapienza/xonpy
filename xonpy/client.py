@@ -201,17 +201,24 @@ class XonClient(_Source):
     def is_connected(self):
         return bool(self.ble and self.ble.is_connected)
 
+    SELECT_WINDOW = 5.0   # s of scanning to see every X.on in range when no address is given
+
     async def find(self):
         """Scan for the headset: the given address, else the one already used (so that a
-        reconnect never moves to another X.on in range), else the first X.on advertising."""
+        reconnect never moves to another X.on in range), else the only X.on in range. With
+        more than one X.on in range (another headset, an emulator) it refuses to choose."""
         scanner = _bleak().BleakScanner
         address = self.address or self._known_address
         if address:
             dev = await scanner.find_device_by_address(address, timeout=self.scan_timeout)
         else:
-            dev = await scanner.find_device_by_filter(
+            found = await scan(min(self.scan_timeout, self.SELECT_WINDOW))
+            if len(found) > 1:
+                names = ", ".join(f"{d.name} {d.address}" for d, _ in found)
+                raise RuntimeError(f"{len(found)} X.on in range ({names}): choose one with --address")
+            dev = found[0][0] if found else await scanner.find_device_by_filter(
                 lambda d, ad: (ad.local_name or d.name or "").startswith(xp.NAME_PREFIX),
-                timeout=self.scan_timeout)
+                timeout=max(self.scan_timeout - self.SELECT_WINDOW, 0.1))
         if dev is None:
             raise RuntimeError("X.on not found. Is it switched on, and is the phone app closed?")
         self._known_address = dev.address
