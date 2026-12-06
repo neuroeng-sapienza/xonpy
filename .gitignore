@@ -13,3 +13,4 @@ recordings/
 bugreport*.zip
 xon_dump.txt
 /xon_notify.csv
+.venv*/

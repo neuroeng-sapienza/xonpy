@@ -21,26 +21,37 @@ class Chunk:
     lost: int = 0            # samples missing (counter gap) just before this chunk
     battery_mv: "int | None" = None
     rssi: "int | None" = None
+    restart: bool = False    # the headset started a new session just before this chunk: loss unknown
+    anomalies: int = 0       # counter irregularities in this chunk (e.g. a repeated counter)
 
 
 class ChunkBuilder:
-    """Converts parsed packets to Chunks and tracks the sample counter."""
+    """Converts parsed packets to Chunks and tracks continuity (lost samples, restarts)."""
 
-    def __init__(self, uv_per_lsb=xp.uv_per_lsb(), g_per_lsb=0.015625):
+    def __init__(self, uv_per_lsb=xp.uv_per_lsb(), g_per_lsb=0.015625, rate=None):
         self.uv_per_lsb = uv_per_lsb
         self.g_per_lsb = g_per_lsb
-        self.seq = xp.SeqTracker()
+        self.continuity = xp.Continuity(rate)
+
+    @property
+    def seq(self):
+        """The continuity tracker (it has .lost and .gaps, like the former SeqTracker)."""
+        return self.continuity
+
+    def configure(self, uv_per_lsb, g_per_lsb, rate=None):
+        """New scales and rate, keeping continuity (e.g. after a reconnect)."""
+        self.uv_per_lsb, self.g_per_lsb = uv_per_lsb, g_per_lsb
+        if rate:
+            self.continuity.rate = rate
 
     def reset(self):
-        """Call after a restart, the headset counter starts again at 1."""
-        self.seq = xp.SeqTracker()
+        """Forget the previous notification: the next one starts a new stream (no loss counted)."""
+        self.continuity.reset()
 
     def __call__(self, pkt: xp.Packet, t: float) -> "Chunk | None":
         if not pkt.samples:
             return None
-        lost = 0
-        for s in pkt.samples:
-            lost += self.seq.feed(s.seq)
+        gap = self.continuity.feed(pkt)
         raw = np.array([s.ch for s in pkt.samples], dtype=np.int16)
         tr = pkt.trailer
         return Chunk(
@@ -51,7 +62,9 @@ class ChunkBuilder:
             accel=np.array([s.accel for s in pkt.samples], dtype=np.float32) * np.float32(self.g_per_lsb),
             saturated=(raw == 32767) | (raw == -32768),
             status=np.array([s.status for s in pkt.samples], dtype=np.uint16),
-            lost=lost,
+            lost=gap.lost,
             battery_mv=tr.battery_mv if tr else None,
             rssi=tr.rssi if tr else None,
+            restart=gap.restart,
+            anomalies=gap.anomalies,
         )
