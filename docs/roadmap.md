@@ -8,7 +8,7 @@
 | # | Decision | Status |
 |---|---|---|
 | D1 | **Home:** this repository is a fork of `coreos-xx/xonpy`, kept in the `neuroeng-sapienza` organisation, so that more than one person can merge | Decided |
-| D2 | **A small 0.1.1 first**: the link fixes that are logic only, tested on recordings, run on a headset before release. The restructuring comes in 0.2 | Decided; 0.1.1 in review (pull request #9) |
+| D2 | **A small 0.1.1 first**: the link fixes that are logic only, tested on recordings, run on a headset before release. The restructuring comes in 0.2 | Decided; 0.1.1 merged (pull request #9) |
 | D3 | **Split the client into a session (pure logic) and transports in 0.2.** The split tests xonpy's own state machine (start sequence, retries, liveness, restarts) without Bluetooth; it does not test the Bluetooth stack, which needs hardware | Proposed |
 | D4 | Build backend: `uv_build`, flat layout kept (`module-root = ""`); `tests/`, `docs/`, `vectors/` in the sdist through `source-include` | Proposed |
 | D5 | Default sample format: 16-bit until a long 24-bit run has been checked; 24-bit by option. Note: the vendor's PC app runs the headset in 24-bit with the extra value (options `03`), and a 2-h 24-bit run was lossless | Proposed |
@@ -148,7 +148,7 @@ outputs     Chunk API and callbacks | LSL (EEG, accel, status, events, impedance
 
 ## 5. Milestones
 
-### 0.1.1: bench-test fixes (in review)
+### 0.1.1: bench-test fixes (merged)
 
 - **B1:** release the old client before connecting. **The duplicate guard:** identical
   consecutive notifications are dropped and counted.
@@ -168,14 +168,18 @@ outputs     Chunk API and callbacks | LSL (EEG, accel, status, events, impedance
 - **G1, part one:** warnings for undecodable notifications, unknown records, and a stream with no
   sample.
 - **G7:** lazy imports. **G8:** replay reads the high-pass; `speed=0`.
-- **Tests:** 43, without Bluetooth. They use:
+- **Rescan** when the Bluetooth stack forgets the headset (BlueZ does after about 30 s), always for
+  the same address.
+- **SIGTERM** stops like Ctrl-C (notifications off, mode `00`, disconnect); without an address,
+  xonpy refuses to choose when more than one X.on is in range.
+- **Tests:** 47, without Bluetooth. They use:
   - a fake bleak for the reconnect logic;
   - synthetic packets for continuity;
   - three short bench recordings.
-- **Done when:**
-  - on a headset, a forced disconnect through xonpy's own reconnect resumes the session with the
-    outage's loss counted, and a power cycle restarts it, without duplicates;
-  - a long run gives no false loss (done on replay: 8 h, 7.5 million samples).
+- **Checked:**
+  - on a headset, walking away for 159 s: the reconnect resumed the session and counted the loss
+    exactly; a power cycle restarted it; no duplicates;
+  - a long run gives no false loss (on replay: 8 h, 7.5 million samples).
 
 ### 0.2: the robust link
 
