@@ -90,15 +90,16 @@ Open questions for the maintainers are in §12.
   - **A foreign session can carry over:** after the vendor's PC app, the first notification was a
     `93` record. It arrived after xonpy had written its settings: settings writes do not change a
     running stream.
-- **A repeated counter** `[1, 1, 2, 3, 4, 5]` follows two of the five restarts that came after a
+- **A repeated counter** `[1, 1, 2, 3, 4, 5]` follows two of the six restarts that came after a
   carry-over. The first record is a real, distinct sample.
 - **`time_ms` is not the sampling clock.**
   - It gains 27–28.5 ppm on the sample count, and steps by 23 or 25 instead of 24 in about 2 % of
     notifications.
   - The sampling clock was 4–13 ppm from the host's.
   - Envelope fits shorter than about 5 minutes err by as much as the drift.
-- **The trailer's second u32 is a timestamp** 0–20 ms before `time_ms`, on the same base:
-  non-zero in 57 % of notifications at 250 Hz, 90 % at 125 Hz, 0 % at 500 Hz.
+- **The trailer's second u32 is the send time of the previous notification**, on the `time_ms`
+  base, or 0: 0 when that send has not happened yet, for the rest of a session after a resume,
+  and for good after 30–40 minutes.
 - **An invalid rate is refused** with ATT error 0x0E, and the rate then reads back 125.
   - 500 Hz needs options bit 0 written first.
   - A refused gain or high-pass keeps its previous value.
@@ -197,7 +198,7 @@ outputs     Chunk API and callbacks | LSL (EEG, accel, status, events, impedance
 - README "What is verified" corrected:
   - alpha reactivity not confirmed;
   - accelerometer about 0.93 g at rest;
-  - F4/C3 order open;
+  - channel order confirmed by a touch test;
   - impedance decoded.
 - **Upstream links:** README and `pyproject.toml` URLs point at this fork; a "Relation to
   upstream" paragraph in the README (§6).
@@ -449,7 +450,8 @@ English, Markdown in the repository.
   - **Trailer:**
     - `time_ms` belongs to the last sample, gains about 27 ppm on the sample count, and jitters
       by ±1 ms;
-    - the second u32 is a timestamp (rate-dependent presence);
+    - the second u32 is the previous notification's send time, or 0 (after a resume, and for good
+      after 30–40 minutes);
     - the first `time_ms` ≈ period × last counter − 1 or − 2.
   - **Formats and settings:**
     - 125 Hz = 4 samples per notification (116 B);
@@ -463,18 +465,22 @@ English, Markdown in the repository.
     - sample notifications continue in impedance mode;
     - status 1 on the first sample, then 2, 3, 4 in blocks of 125 samples (2 and 3 only with every
       electrode open);
-    - `a0` records every 126–252 samples.
+    - `a0` records on notification boundaries: the first after 120 samples, then every 252, 126,
+      252, 120; Gnd/Ref and the EEG channels update in alternate records.
   - **Sessions:** after a drop the headset keeps recording and a reconnect can resume without a
     mode write; options `00` while the rate holds 500 Hz gives no notification at all.
   - **Trailer status byte:** 4 charging, 3 normal, 2 low, 1 critical; on the charger the battery
     field reads the charger.
-  - **Sensors:** accelerometer about 0.93 g at rest; F4/C3 order open.
+  - **Sensors:** accelerometer about 0.93 g at rest; channel order confirmed (touch test); AUX
+    about 10 times smaller with options bit 1.
   - **GATT:**
     - Channel energy is 160 bytes (40 float32);
     - the high-pass 0x2904 says IEEE-11073 but the value is IEEE-754;
-    - advertising every 190 ms with flags, appearance and name, and an empty scan response.
-  - **Link:** connection parameters 15 ms, latency 0, a 4-s supervision timeout (requested about
-    2 s after connecting); LE 1M only; DLE 251.
+    - advertising every 187.5 ms plus a random delay, with Appearance, Flags and Name in that
+      order, and an empty scan response.
+  - **Link:** the headset requests MTU 247 at the second connection event, then DLE 251; it asks
+    for 15 ms, latency 0 and a 4-s supervision timeout only when the central connects at another
+    interval; LE 1M only.
   - **Not confirmed:** one central at a time.
 
 ## 11. Measurements that need a real headset
@@ -496,7 +502,6 @@ All on a table; raw logs kept.
 
 | Question | How to settle it |
 |---|---|
-| F4/C3 order | Touch test with longer touches |
 | Alpha reactivity | More subjects and sessions |
 | The extra i24 (AUX DC path or BIP?) | A known signal on AUX |
 | 24-bit rail values | A saturated 24-bit recording |
