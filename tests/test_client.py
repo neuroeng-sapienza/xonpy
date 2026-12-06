@@ -27,8 +27,10 @@ class Fake:
         pass
 
     def __init__(self):
-        self.clients, self.scans, self.reads = [], 0, []
+        self.clients, self.scans, self.reads, self.writes = [], 0, [], []
         self.failures = []          # exceptions to raise on the next connect() calls
+        self.mode = 0               # Recording Mode: kept across drops, 0 after a power cycle
+        self.values = dict(READS)
         fake = self
 
         class Device:
@@ -65,10 +67,15 @@ class Fake:
 
             async def read_gatt_char(self, uuid):
                 fake.reads.append(uuid)
-                return READS[uuid]
+                return bytes([fake.mode]) if uuid == xp.CHR_MODE else fake.values[uuid]
 
             async def write_gatt_char(self, uuid, data, response):
-                pass
+                fake.writes.append((uuid, bytes(data)))
+                if uuid == xp.CHR_MODE:
+                    fake.mode = data[0]
+
+            def mode_writes(self):
+                return [d[0] for u, d in fake.writes if u == xp.CHR_MODE]
 
             async def start_notify(self, uuid, callback):
                 self.notify = callback
@@ -113,6 +120,8 @@ def test_reconnect_releases_the_old_client_and_keeps_continuity(fake):
         return xon, events, chunks, first, new
 
     xon, events, chunks, first, new = asyncio.run(run())
+    assert "resumed the running session" in events
+    assert new.mode_writes() == [1, 0]             # no mode write on reconnect; 0 is close()
     assert first.disconnects == 1                  # B1: the old client is released
     assert len(fake.clients) == 4                  # the first, two failed attempts, the new one
     assert fake.scans == 1                         # B2: the device is kept, no new scan
@@ -140,6 +149,7 @@ def test_a_drop_during_reconnect_does_not_start_a_second_loop(fake):
             await orig_start(self, configure)
 
         xon.start = start_and_drop.__get__(xon)
+        fake.mode = 0                       # power cycle: the reconnect needs a full start
         xon.ble.drop()
         await wait_for(lambda: "reconnected" in events)
         await asyncio.sleep(0.1)                # a second loop would reconnect a second time
@@ -186,3 +196,89 @@ def test_duplicates_from_a_stale_subscription_are_dropped(fake):
     assert len(raw) == 10 and len(chunks) == 5
     assert xon.counters["duplicates"] == 5
     assert sum(c.lost for c in chunks) == 0
+
+
+def run_reconnect(fake, after_resume, **kw):
+    """Start, drop, reconnect; after_resume(xon, client) runs once the new client exists."""
+    async def run():
+        xon = XonClient(reconnect_delay=0.01, **kw)
+        events, chunks = [], []
+        xon.on_event, xon.on_chunk = events.append, chunks.append
+        await xon.connect()
+        await xon.start()
+        xon.ble.notify(None, notification(1, 23))
+        first = xon.ble
+        first.drop()
+        await wait_for(lambda: "reconnected" in events)
+        await after_resume(xon, xon.ble)
+        await xon.close()
+        return xon, events, chunks
+    return asyncio.run(run())
+
+
+def test_power_cycle_needs_a_full_start(fake):
+    async def run():
+        xon = XonClient(reconnect_delay=0.01)
+        events = []
+        xon.on_event = events.append
+        await xon.connect()
+        await xon.start()
+        fake.mode = 0                                  # the headset was switched off and on
+        xon.ble.drop()
+        await wait_for(lambda: "reconnected" in events)
+        await xon.close()
+        return events
+    events = asyncio.run(run())
+    assert [d[0] for u, d in fake.writes if u == xp.CHR_MODE] == [1, 1, 0]
+    assert not any("resum" in e for e in events)
+
+
+def test_resume_counts_the_outage_exactly(fake):
+    async def after(xon, new):
+        new.notify(None, notification(1 + 6 + 798, 23 + 4 * 804))   # 798 samples lost
+    xon, events, chunks = run_reconnect(fake, after)
+    assert "resumed the running session" in events
+    assert [c.lost for c in chunks] == [0, 798] and not any(c.restart for c in chunks)
+
+
+def test_resume_falls_back_when_the_stream_is_not_ours(fake):
+    async def after(xon, new):
+        new.notify(None, notification(1, 19))         # a new session, not the one we left
+        await wait_for(lambda: [d[0] for u, d in fake.writes if u == xp.CHR_MODE] == [1, 1])
+    xon, events, chunks = run_reconnect(fake, after)
+    assert "cannot resume (the stream does not continue the session): restarting the session" in events
+    assert [d[0] for u, d in fake.writes if u == xp.CHR_MODE] == [1, 1, 0]
+
+
+def test_resume_falls_back_when_nothing_arrives(fake):
+    async def after(xon, new):
+        await wait_for(lambda: [d[0] for u, d in fake.writes if u == xp.CHR_MODE] == [1, 1])
+    xon, events, chunks = run_reconnect(fake, after, start_timeout=0.05)
+    assert any(e.startswith("cannot resume (no notification within 0.05 s)") for e in events)
+
+
+def test_a_silent_start_is_reported(fake):
+    async def run():
+        xon = XonClient(start_timeout=0.05)
+        events = []
+        xon.on_event = events.append
+        await xon.connect()
+        await xon.start()
+        await asyncio.sleep(0.1)
+        await xon.close()
+        return events
+    events = asyncio.run(run())
+    assert "warning: no notification within 0.05 s of the start (rate 250 Hz)" in events
+
+
+def test_500_hz_without_configuring_is_refused(fake):
+    fake.values[xp.CHR_RATE] = struct.pack("<h", 500)   # left by a 24-bit session
+
+    async def run():
+        xon = XonClient()
+        await xon.connect()
+        with pytest.raises(RuntimeError, match="500 Hz"):
+            await xon.start(configure=False)
+        await xon.close()
+    asyncio.run(run())
+    assert 1 not in [d[0] for u, d in fake.writes if u == xp.CHR_MODE]   # never started

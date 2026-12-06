@@ -92,6 +92,7 @@ class _Source:
         self._lengths.clear()
 
     def _deliver(self, data: bytes, t: float):
+        """Parse one notification and hand out its chunk. Returns the chunk, or None."""
         try:
             pkt = xp.parse(data)
         except ValueError:
@@ -102,14 +103,14 @@ class _Source:
             # Two identical notifications in a row cannot both be real: the counter moves.
             # Seen when a stale BLE subscription survives a reconnect.
             self._warn("duplicates", "duplicate notification dropped")
-            return
+            return None
         self._last_raw = data
         self._since_start["notifications"] += 1
         self._lengths[len(data)] += 1
         if pkt is None:
             self._warn("undecodable", f"undecodable notification of {len(data)} bytes dropped "
                                       "(truncated? check the BLE MTU)")
-            return
+            return None
         for tag, payload in pkt.unknown:
             self._warn(f"unknown_0x{tag:02x}",
                        f"record 0x{tag:02x} ({len(payload)} bytes) not decoded by this xonpy version: "
@@ -122,7 +123,7 @@ class _Source:
                                      f"lengths {dict(self._lengths)}")
         chunk = self._builder(pkt, t) if pkt else None
         if chunk is None:
-            return
+            return None
         if chunk.restart:
             self._emit("headset restarted its sample counter")
         if self.on_chunk:
@@ -131,6 +132,7 @@ class _Source:
             if q.full():          # slow consumer: drop the oldest
                 q.get_nowait()
             q.put_nowait(chunk)
+        return chunk
 
     def _end_streams(self):
         for q in self._queues:
@@ -162,11 +164,17 @@ class XonClient(_Source):
 
     reconnect: after an unexpected drop, try again every reconnect_delay seconds until close().
     Each attempt waits up to connect_timeout for the headset; the scan is repeated only when
-    the Bluetooth stack no longer knows the device.
+    the Bluetooth stack no longer knows the device. After a drop the headset keeps recording,
+    so a reconnect resumes the running session when it can (no mode write: the sample counter
+    continues and the loss is exact), and restarts it otherwise (e.g. after a power cycle).
+
+    start_timeout: seconds without any notification after a start before a warning (or, when
+    resuming, before the session is restarted).
     """
 
     def __init__(self, address=None, *, rate=250, gain=8, highpass=0.5, mode="eeg",
-                 reconnect=True, scan_timeout=15.0, connect_timeout=20.0, reconnect_delay=1.0):
+                 reconnect=True, scan_timeout=15.0, connect_timeout=20.0, reconnect_delay=1.0,
+                 start_timeout=2.0):
         super().__init__()
         if rate not in RATES:
             raise ValueError(f"rate must be one of {RATES}")
@@ -177,12 +185,16 @@ class XonClient(_Source):
         self.reconnect = reconnect
         self.scan_timeout, self.connect_timeout = scan_timeout, connect_timeout
         self.reconnect_delay = reconnect_delay
+        self.start_timeout = start_timeout
         self.ble = None          # the BleakClient, for raw GATT access
         self.device = None
         self._configure = True
         self._streaming = False
         self._closing = False
         self._reconnect_task = None
+        self._resuming = False
+        self._watchdog = None
+        self._restart_task = None
 
     @property
     def is_connected(self):
@@ -253,6 +265,7 @@ class XonClient(_Source):
     async def start(self, configure=True):
         """Run the app's start sequence (docs/protocol.md). configure=False keeps the headset's settings."""
         self._configure = configure
+        self._resuming = False
         await self._write(xp.CHR_OPTIONS, b"\x00")
         if configure:
             await self._write(xp.CHR_RATE, struct.pack("<h", self.rate))
@@ -264,16 +277,68 @@ class XonClient(_Source):
         if configure and (self.info.rate, self.info.gain) != (self.rate, self.gain):
             raise RuntimeError(f"headset did not accept rate {self.rate} / gain {self.gain}, "
                                f"reads back {self.info.rate} / {self.info.gain}")
+        if self.info.rate not in RATES:
+            # e.g. 500 Hz left by a 24-bit session: with options 00 the headset then sends nothing
+            raise RuntimeError(f"the headset is set to {self.info.rate} Hz, which it streams only in "
+                               "24-bit mode, not supported by this version: use configure=True")
         self._set_scale()
         self._started()
         await self.ble.start_notify(xp.CHR_DATA, self._on_notify)
         self._emit("notify on")
         await self._write(xp.CHR_MODE, bytes([xp.MODES[self.mode]]))
         self._streaming = True
+        self._watch_start()
+
+    async def _resume(self):
+        """After a reconnect: if the headset is still recording with our settings, enable
+        notifications only. Returns False when a full start is needed."""
+        mode = await self._read(xp.CHR_MODE, "<B")
+        if mode != xp.MODES[self.mode]:
+            return False                          # e.g. 0 after a power cycle
+        rate = await self._read(xp.CHR_RATE, "<h")
+        gain = await self._read(xp.CHR_GAIN, "<h")
+        highpass = await self._read(xp.CHR_HIGHPASS, "<f")
+        if (rate, gain) != (self.info.rate, self.info.gain) or abs(highpass - self.info.highpass) > 1e-6:
+            return False
+        self._started()
+        self._resuming = True
+        await self.ble.start_notify(xp.CHR_DATA, self._on_notify)
+        self._emit("notify on, resuming the running session")
+        self._watch_start()
+        return True
+
+    def _watch_start(self):
+        if self._watchdog:
+            self._watchdog.cancel()
+        self._watchdog = asyncio.get_running_loop().call_later(self.start_timeout, self._check_started)
+
+    def _check_started(self):
+        self._watchdog = None
+        if self._since_start["notifications"] or self._closing or not self._streaming:
+            return
+        if self._resuming:
+            self._resume_failed(f"no notification within {self.start_timeout:g} s")
+        else:
+            self._warn("no_notifications", f"no notification within {self.start_timeout:g} s of the start "
+                                           f"(rate {self.info.rate} Hz)")
+
+    def _resume_failed(self, why):
+        self._resuming = False
+        self._emit(f"cannot resume ({why}): restarting the session")
+        if self._restart_task is None or self._restart_task.done():
+            self._restart_task = asyncio.ensure_future(self._restart_session())
+
+    async def _restart_session(self):
+        try:
+            await self.ble.stop_notify(xp.CHR_DATA)
+            await self.start(self._configure)
+        except Exception as e:
+            self._emit(f"restarting the session failed: {e!r}")   # a drop: the reconnect handles it
 
     async def stop(self):
         """Stop streaming, stay connected."""
         self._streaming = False
+        self._resuming = False
         if self.is_connected:
             await self.ble.stop_notify(xp.CHR_DATA)
             self._emit("notify off")
@@ -282,8 +347,9 @@ class XonClient(_Source):
     async def close(self):
         """Stop, disconnect, end stream() iterators. No reconnect after this."""
         self._closing = True
-        if self._reconnect_task:
-            self._reconnect_task.cancel()
+        for task in (self._reconnect_task, self._restart_task, self._watchdog):
+            if task:
+                task.cancel()
         try:
             await self.stop()
         except Exception as e:
@@ -293,7 +359,16 @@ class XonClient(_Source):
         self._end_streams()
 
     def _on_notify(self, _, data):
-        self._deliver(bytes(data), time.time())
+        before = self._since_start["notifications"]
+        chunk = self._deliver(bytes(data), time.time())
+        if not self._resuming or self._since_start["notifications"] == before:   # not resuming, or a duplicate
+            return
+        if chunk is not None and not chunk.restart:
+            self._resuming = False
+            self._emit("resumed the running session")
+        else:
+            # Not our session (another central may have changed it meanwhile), or not decodable.
+            self._resume_failed("the stream does not continue the session")
 
     def _on_ble_disconnect(self, client):
         if client is not self.ble:
@@ -313,7 +388,8 @@ class XonClient(_Source):
             attempts += 1
             try:
                 await self.connect(read_info=False)
-                await self.start(self._configure)
+                if not await self._resume():
+                    await self.start(self._configure)
             except Exception as e:
                 self._emit(f"reconnect failed: {e!r}")
                 if isinstance(e, not_found):
