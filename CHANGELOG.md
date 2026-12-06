@@ -16,8 +16,10 @@ firmware 33030501). The API is unchanged; new fields and options are additions.
   notifications (which cannot both be real, since the counter moves) are dropped and counted.
 - **Reconnecting could take 45 s.** Attempts backed off from 1 to 30 s, and each failure started
   a new 15-s scan. Attempts now come every `reconnect_delay` seconds (default 1), with the device
-  found by the first scan; a new scan happens only when the Bluetooth stack has forgotten it. The
-  device information is not read again on reconnect.
+  found by the first scan. A new scan happens when the Bluetooth stack has forgotten the device
+  (BlueZ removes it about 30 s after it was last seen), or after three failed attempts; it always
+  looks for the same address, so a reconnect never moves to another X.on in range. The device
+  information is not read again on reconnect.
 - **A restart of the headset's counter was counted as lost samples** (thousands at a time when
   the old counter was above 32768). The 16-bit counter wraps every 262 s at 250 Hz, so its step
   cannot tell a restart from a gap. Continuity now uses the trailer's `time_ms` as well: it goes

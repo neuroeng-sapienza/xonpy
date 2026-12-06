@@ -23,11 +23,15 @@ def notification(first_seq, t_ms, n=6):
 class Fake:
     """A fake bleak module: records what xonpy does, fails connects on request."""
 
-    class DeviceNotFound(Exception):
+    class BleakError(Exception):
+        pass
+
+    class DeviceNotFound(BleakError):
         pass
 
     def __init__(self):
         self.clients, self.scans, self.reads, self.writes = [], 0, [], []
+        self.scanned_addresses = []
         self.failures = []          # exceptions to raise on the next connect() calls
         self.mode = 0               # Recording Mode: kept across drops, 0 after a power cycle
         self.values = dict(READS)
@@ -41,6 +45,12 @@ class Fake:
             async def find_device_by_filter(f, timeout):
                 fake.scans += 1
                 return Device()
+
+            @staticmethod
+            async def find_device_by_address(address, timeout):
+                fake.scans += 1
+                fake.scanned_addresses.append(address)
+                return Device() if address == Device.address else None
 
         class Client:
             def __init__(self, device, disconnected_callback, timeout):
@@ -84,7 +94,8 @@ class Fake:
                 self.notify = None
 
         self.module = types.SimpleNamespace(BleakClient=Client, BleakScanner=Scanner,
-                                            exc=types.SimpleNamespace(BleakDeviceNotFoundError=Fake.DeviceNotFound))
+                                            exc=types.SimpleNamespace(BleakDeviceNotFoundError=Fake.DeviceNotFound,
+                                                                      BleakError=Fake.BleakError))
 
 
 @pytest.fixture
@@ -175,6 +186,36 @@ def test_device_forgotten_by_the_stack_is_scanned_again(fake):
 
     asyncio.run(run())
     assert fake.scans == 2
+    assert fake.scanned_addresses == ["00:00:00:00:00:01"]    # the same headset, not any X.on
+
+
+def rescan_after(fake, failures):
+    async def run():
+        xon = XonClient(reconnect_delay=0.01)
+        events = []
+        xon.on_event = events.append
+        await xon.connect()
+        await xon.start()
+        fake.failures = list(failures)
+        xon.ble.drop()
+        await wait_for(lambda: "reconnected" in events)
+        await xon.close()
+        return events
+    return asyncio.run(run())
+
+
+def test_bluez_removing_the_device_triggers_a_scan(fake):
+    # BlueZ drops a device about 30 s after it was last seen; bleak 3.1 then raises a plain
+    # BleakError, not BleakDeviceNotFoundError (seen on a Pi 5, BlueZ 5.82)
+    events = rescan_after(fake, [Fake.BleakError("device 'dev_00_00_00_00_00_01' not found")])
+    assert fake.scans == 2 and "scanning again for 00:00:00:00:00:01" in events
+
+
+def test_repeated_failures_trigger_a_scan(fake):
+    rescan_after(fake, [OSError("timed out")] * 2)
+    assert fake.scans == 1                       # two failures: keep waiting for the known device
+    rescan_after(fake, [OSError("timed out")] * 3)
+    assert fake.scans == 1 + 1 + 1               # the second run's first scan, then one rescan
 
 
 def test_duplicates_from_a_stale_subscription_are_dropped(fake):

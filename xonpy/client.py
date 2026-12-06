@@ -7,7 +7,7 @@
 Callbacks (on_chunk, on_packet, on_event, on_disconnect) are an alternative to stream().
 bleak is imported only when the headset is used, so the replay works without it.
 """
-import asyncio, collections, logging, struct, time
+import asyncio, collections, logging, re, struct, time
 from dataclasses import dataclass
 
 from . import protocol as xp
@@ -188,6 +188,7 @@ class XonClient(_Source):
         self.start_timeout = start_timeout
         self.ble = None          # the BleakClient, for raw GATT access
         self.device = None
+        self._known_address = None
         self._configure = True
         self._streaming = False
         self._closing = False
@@ -201,15 +202,19 @@ class XonClient(_Source):
         return bool(self.ble and self.ble.is_connected)
 
     async def find(self):
+        """Scan for the headset: the given address, else the one already used (so that a
+        reconnect never moves to another X.on in range), else the first X.on advertising."""
         scanner = _bleak().BleakScanner
-        if self.address:
-            dev = await scanner.find_device_by_address(self.address, timeout=self.scan_timeout)
+        address = self.address or self._known_address
+        if address:
+            dev = await scanner.find_device_by_address(address, timeout=self.scan_timeout)
         else:
             dev = await scanner.find_device_by_filter(
                 lambda d, ad: (ad.local_name or d.name or "").startswith(xp.NAME_PREFIX),
                 timeout=self.scan_timeout)
         if dev is None:
             raise RuntimeError("X.on not found. Is it switched on, and is the phone app closed?")
+        self._known_address = dev.address
         return dev
 
     async def _release(self):
@@ -380,9 +385,19 @@ class XonClient(_Source):
         if self._streaming and self.reconnect and not self._closing and not reconnecting:
             self._reconnect_task = asyncio.ensure_future(self._reconnect())
 
+    RESCAN_AFTER = 3   # consecutive failed reconnect attempts before scanning again anyway
+
+    @staticmethod
+    def _forgotten(e):
+        """bleak's ways of saying that the Bluetooth stack no longer knows the device. BlueZ
+        removes a device about 30 s after it was last seen; bleak then raises a plain
+        BleakError("device 'dev_…' not found") before it gets to BleakDeviceNotFoundError."""
+        exc = _bleak().exc
+        return isinstance(e, exc.BleakDeviceNotFoundError) or (
+            isinstance(e, exc.BleakError) and re.search(r"device '[^']*' not found", str(e)) is not None)
+
     async def _reconnect(self):
-        t0, attempts = time.monotonic(), 0
-        not_found = _bleak().exc.BleakDeviceNotFoundError
+        t0, attempts, failures = time.monotonic(), 0, 0
         while not self._closing:
             await asyncio.sleep(self.reconnect_delay)
             attempts += 1
@@ -391,9 +406,12 @@ class XonClient(_Source):
                 if not await self._resume():
                     await self.start(self._configure)
             except Exception as e:
+                failures += 1
                 self._emit(f"reconnect failed: {e!r}")
-                if isinstance(e, not_found):
-                    self.device = None    # the stack forgot the headset: scan again next time
+                if self.device is not None and (self._forgotten(e) or failures % self.RESCAN_AFTER == 0):
+                    self.device = None    # scan again, for the same address: the scan also lets
+                                          # the stack see the headset's advertising again
+                    self._emit(f"scanning again for {self._known_address}")
                 continue
             self._emit("reconnected")
             self._emit(f"outage {time.monotonic() - t0:.1f} s, {attempts} attempt(s)")
