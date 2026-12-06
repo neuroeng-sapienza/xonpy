@@ -3,7 +3,7 @@
 All notable changes to xonpy. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
-## [0.1.1] - unreleased
+## [0.1.1] - 2026-12-06
 
 Fixes for problems found in bench tests on a Raspberry Pi 5 (BlueZ 5.82, bleak 3.1.0, headset
 firmware 33030501). The API is unchanged; new fields and options are additions.
