@@ -111,8 +111,8 @@
   counter and `time_ms` continuing (3 of 3 repetitions). The loss is then exact from the counter.
 - **Options `00` written while the rate holds 500 Hz:** the mode write is accepted, then no
   notification arrives at all.
-- **The trailer's last byte is a status:** 3, or 4 while charging. On the charger the battery
-  field reads the charger's voltage.
+- **The trailer's last byte is a charge and battery status:** 4 charging, 3 normal, 2 low, 1
+  critical. On the charger the battery field reads the charger's voltage.
 - **Long runs on a table were lossless:** 8 h 20 min in 16-bit until the battery ran out (7.5
   million samples), and 2 h in 24-bit (214-byte notifications, longest gap 90 ms). The sampling
   clock was −5.0 to −6.5 ppm from the host's; `time_ms` gained 25.9–27.6 ppm on the counter.
@@ -216,7 +216,7 @@ outputs     Chunk API and callbacks | LSL (EEG, accel, status, events, impedance
   - 32767 = open; the first record after the start is "not ready";
   - `on_impedance`; `xonpy impedance` (a live table); an irregular-rate LSL stream.
   - The EEG stream is marked or paused while the 10-Hz test signal is on.
-  - Status cycles 2, 3, 4 on the bench; this differs from older captures.
+  - The first sample has status 1, then blocks of 125 samples cycle 2, 3, 4.
 - **`set_mode()`** on a live connection (impedance check, then EEG, without restarting the
   process).
 - **G6:** `serial=` to pick a headset on every OS; `adapter=` on Linux (bleak 3.x:
@@ -360,7 +360,8 @@ macOS settle on is not yet measured. Since 0.1.1 a truncated notification raises
     `protocol.md` first.
 - **Independent anchors, so the oracle is not only xonpy's own reading:**
   - one notification per format decoded byte by byte by hand in `vectors/README.md`;
-  - the cross-run identity "16-bit = 24-bit ÷ 8";
+  - the cross-run identity "16-bit = 24-bit ÷ 8" (options `02` against `03`; between `00` and
+    `01` the start transient does not repeat);
   - agreement with an independent parser.
 - `vectors/README.md` gives the provenance of each vector (recording, row range, what was
   masked) and its sha256.
@@ -458,12 +459,13 @@ English, Markdown in the repository.
   - **Impedance:**
     - decoded, kΩ = raw / 10;
     - sample notifications continue in impedance mode;
-    - status cycles 2, 3, 4 (125 samples each) on the bench;
+    - status 1 on the first sample, then 2, 3, 4 in blocks of 125 samples (2 and 3 only with every
+      electrode open);
     - `a0` records every 126–252 samples.
   - **Sessions:** after a drop the headset keeps recording and a reconnect can resume without a
     mode write; options `00` while the rate holds 500 Hz gives no notification at all.
-  - **Trailer status byte:** 3, or 4 while charging; on the charger the battery field reads the
-    charger.
+  - **Trailer status byte:** 4 charging, 3 normal, 2 low, 1 critical; on the charger the battery
+    field reads the charger.
   - **Sensors:** accelerometer about 0.93 g at rest; F4/C3 order open.
   - **GATT:**
     - Channel energy is 160 bytes (40 float32);
