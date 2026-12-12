@@ -3,7 +3,7 @@
 All notable changes to xonpy. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
-## [0.1.2] - unreleased
+## [0.1.2] - 2026-12-12
 
 ### Fixed
 - **Closing during a reconnect could leave the headset connected to nobody** (BlueZ). `close()`
