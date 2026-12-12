@@ -3,6 +3,16 @@
 All notable changes to xonpy. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - unreleased
+
+### Fixed
+- **Closing during a reconnect could leave the headset connected to nobody** (BlueZ). `close()`
+  (and so SIGTERM) cancelled the reconnect and disconnected the client at once; bleak's clean-up,
+  which sends the Disconnect that cancels BlueZ's pending Connect, then failed on a closed D-Bus
+  connection. When the headset advertised again, bluetoothd completed the Connect on its own: the
+  headset was connected, unused and no longer advertising, and the next run reported "X.on not
+  found". `close()` now waits for the cancelled reconnect to unwind before disconnecting.
+
 ## [0.1.1] - 2026-12-06
 
 Fixes for problems found in bench tests on a Raspberry Pi 5 (BlueZ 5.82, bleak 3.1.0, headset
